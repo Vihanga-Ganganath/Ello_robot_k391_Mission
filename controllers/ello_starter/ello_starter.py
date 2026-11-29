@@ -105,7 +105,6 @@ class MazeNavigator:
             self.blocked_edges.add((from_node, move_dir))
             if from_node in self.adj:
                 self.adj[from_node][move_dir] = "BLOCKED"
-            print(f"GRAPH: Blocked edge from {from_node} in dir {move_dir}")
         self.blocked_spots.append((self.x, self.y, blocked_dir))
 
     def _bfs_next_dir_to_unexplored(self, start_node):
@@ -195,22 +194,6 @@ class MazeNavigator:
                     dir_bias = 5
             return base + (visits * 25) + dir_bias
 
-        candidates_info = {
-            d: {
-                "label": dir_to_turn[d][1],
-                "turn_deg": dir_to_turn[d][0],
-                "score": branch_score(d),
-                "state": self.adj[node].get(d),
-                "visits": self.edge_visits.get((node, d), 0),
-            }
-            for d in available_dirs
-        }
-        print(
-            f"JUNCTION DETAIL node={node} pos=({self.x:.2f}, {self.y:.2f}) "
-            f"heading={self.heading_deg:.1f} (base={base_dir}) hunt_by={hunting_blue_or_yellow} "
-            f"candidates={candidates_info}"
-        )
-
         if available_dirs:
             chosen_dir = min(available_dirs, key=branch_score)
         else:
@@ -223,7 +206,6 @@ class MazeNavigator:
         self.last_move = (node, chosen_dir)
         self.edge_visits[(node, chosen_dir)] = self.edge_visits.get((node, chosen_dir), 0) + 1
         turn_deg, label = dir_to_turn.get(chosen_dir, (0, "STRAIGHT"))
-        print(f"BFS NODE {node} heading={base_dir} -> {chosen_dir} ({label}, turn={turn_deg})")
         return turn_deg, label
 
 
@@ -344,7 +326,7 @@ def has_clear_path(ir_vals, front_val):
 
 
 def center_line_on_middle_ir(robot, step, left, right, left_enc, right_enc, ir, nav):
-    """Makes a short fine adjustment so the black line sits near the center IR sensor (ir[3])."""
+    """Sweeps slightly left and right to align the black line under the center IR sensor (ir[3])."""
     for sweep_dir, max_steps in [(1.0, 12), (-1.0, 24), (1.0, 12)]:
         for _ in range(max_steps):
             if robot.step(step) == -1:
@@ -392,10 +374,9 @@ def recover_from_rock(robot, step, left, right, left_enc, right_enc, ir, nav, fr
 
         ir_vals = [s.getValue() for s in ir]
         front_val = front.getValue()
-        print(f"ROCK 90-STEP {step_idx}: dir={current_dir} front={front_val:.1f} ir={ir_vals}")
 
         if has_clear_path(ir_vals, front_val):
-            print(f"PATH DETECTED at dir={current_dir} after {step_idx * 90} deg")
+            # Re-center the black guide line under ir[3] so upcoming junctions are detected reliably
             center_line_on_middle_ir(robot, step, left, right, left_enc, right_enc, ir, nav)
             break
 
@@ -523,19 +504,10 @@ def main():
             can_right = ir_vals[5] < BLACK_THRESH and ir_vals[6] < BLACK_THRESH
 
             if can_left or can_right:
-                print(
-                    f"JUNCTION DETECTED: pos=({nav.x:.2f}, {nav.y:.2f}) "
-                    f"heading={nav.heading_deg:.1f} ir={[round(v, 1) for v in ir_vals]} "
-                    f"can_left={can_left} can_right={can_right}"
-                )
                 # Advance 0.13 m so the wheel axle aligns with the junction center (IR offset = +0.13 m)
                 move_forward(robot, step, left, right, left_enc, right_enc, nav, 0.13)
                 after_ir = [s.getValue() for s in ir]
                 can_straight = any(after_ir[i] < BLACK_THRESH for i in (2, 3, 4))
-                print(
-                    f"AFTER 0.13m ADVANCE: after_ir={[round(v, 1) for v in after_ir]} "
-                    f"can_straight={can_straight}"
-                )
 
                 hunting_blue_or_yellow = target_idx >= 2
                 turn_deg, label = nav.choose_turn(
