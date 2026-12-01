@@ -42,6 +42,12 @@ class MazeNavigator:
         self.current_node = (0, 0)
         self.last_move = None           # දැනට ගමන් කරන මාර්ගයට පෙර හන්දිය සහ දිශාව මෙහි තබාගනී
         self.edge_visits = {}           # එක් එක් මාර්ගයේ ගමන් කළ වාර ගණන ගණනය කරයි
+        self.edge_lengths = {}
+        self.checkpoints = {}           # color -> stable graph waypoint (including out-of-order colors)
+        self.checkpoint_positions = {}
+        self.travel_distance = 0.0
+        self.departure_distance = 0.0
+        self.recovery_incoming_dir = None
 
     def reset_encoders(self, l_val, r_val):
         """පළමු ස්ථාන ගණනය නිවැරදිව ඇරඹීමට encoder වල ආරම්භක අගයන් සකසයි."""
@@ -57,6 +63,7 @@ class MazeNavigator:
 
         # රෝද දෙකේ සාමාන්‍ය ගමන් දුර සහ දැනට ඇති දිශාවෙන් නව ස්ථානය ගණනය කරයි
         dc = (dl + dr) / 2.0
+        self.travel_distance += abs(dc)
         rad = math.radians(self.heading_deg)
         self.x += dc * math.cos(rad)
         self.y += dc * math.sin(rad)
@@ -84,18 +91,99 @@ class MazeNavigator:
                 self.adj[node][d] = None
 
         # අවහිර මාර්ග තත්ත්වය වෙනස් නොකර, පෙර හන්දිය සහ මෙය දෙපසට සම්බන්ධ කරයි
-        if self.last_move is not None:
-            prev_node, prev_dir = self.last_move
-            if prev_node in self.adj and (prev_node, prev_dir) not in self.blocked_edges:
-                if self.adj[prev_node].get(prev_dir) != "BLOCKED":
-                    self.adj[prev_node][prev_dir] = node
-            rev_dir = (prev_dir + 180) % 360
-            if rev_dir in available_dirs and (node, rev_dir) not in self.blocked_edges:
-                if self.adj[node].get(rev_dir) != "BLOCKED":
-                    self.adj[node][rev_dir] = prev_node
+        self._connect_arrival(node)
 
         self.current_node = node
         return node
+
+    def _connect_arrival(self, node):
+        """Connect a traversed segment both ways, including the incoming exit."""
+        if self.recovery_incoming_dir is not None:
+            # Recovery can pass a junction without detecting it. We know which
+            # road we arrived on, but cannot safely invent its other endpoint.
+            incoming = self.recovery_incoming_dir
+            self.recovery_incoming_dir = None
+            exits = self.adj.setdefault(node, {})
+            if (node, incoming) not in self.blocked_edges and exits.get(incoming) != "BLOCKED":
+                if exits.get(incoming) is None:
+                    exits[incoming] = "VISITED"
+                self.edge_visits[(node, incoming)] = max(
+                    1, self.edge_visits.get((node, incoming), 0))
+            print(f"RECOVERY ARRIVAL: node={node}, incoming={incoming}")
+        if self.last_move is None:
+            return
+        previous, direction = self.last_move
+        if previous == node or (previous, direction) in self.blocked_edges:
+            return
+        reverse = (direction + 180) % 360
+        if (node, reverse) in self.blocked_edges:
+            return
+        length = max(0.01, self.travel_distance - self.departure_distance)
+        self.adj.setdefault(previous, {})[direction] = node
+        self.adj.setdefault(node, {})[reverse] = previous
+        # Retain the first measurement: opposite pad entry edges differ in position.
+        length = self.edge_lengths.get((previous, direction), length)
+        self.edge_lengths[(previous, direction)] = length
+        self.edge_lengths[(node, reverse)] = length
+
+    def finish_rock_recovery(self):
+        """Remember the return road without linking it through the blocked edge."""
+        self.last_move = None
+        self.recovery_incoming_dir = (self.snap_dir(self.heading_deg) + 180) % 360
+
+    def _depart(self, node, direction):
+        self.last_move = (node, direction)
+        self.departure_distance = self.travel_distance
+        self.edge_visits[(node, direction)] = self.edge_visits.get((node, direction), 0) + 1
+
+    def remember_checkpoint(self, color):
+        """Called once per stable pad entry, never for each line-following frame."""
+        node = self.checkpoints.setdefault(color, ("checkpoint", color))
+        self.checkpoint_positions.setdefault(color, (self.x, self.y))
+        direction = self.snap_dir(self.heading_deg)
+        self.adj.setdefault(node, {}).setdefault(direction, None)
+        self._connect_arrival(node)
+        self.current_node = node
+        return node
+
+    def route_to_checkpoint(self, start, color, allowed_dirs=None):
+        """Dijkstra on measured, nonnegative distances; only called at decisions."""
+        target = self.checkpoints.get(color)
+        if target is None or target == start:
+            return None
+        queue = [(0.0, 0, start, None)]
+        best = {start: 0.0}
+        counter = 0
+        while queue:
+            cost, _, node, first = heapq.heappop(queue)
+            if cost != best.get(node):
+                continue
+            if node == target:
+                return first
+            for direction, neighbor in self.adj.get(node, {}).items():
+                if (node, direction) in self.blocked_edges or not isinstance(neighbor, tuple):
+                    continue
+                if node == start and allowed_dirs is not None and direction not in allowed_dirs:
+                    continue
+                length = self.edge_lengths.get((node, direction))
+                if length is None:
+                    continue
+                candidate = cost + length
+                if candidate < best.get(neighbor, float("inf")):
+                    best[neighbor] = candidate
+                    counter += 1
+                    heapq.heappush(queue, (candidate, counter, neighbor,
+                                          direction if first is None else first))
+        return None
+
+    def checkpoint_departure(self, target):
+        forward = self.snap_dir(self.heading_deg)
+        direction = self.route_to_checkpoint(self.current_node, target,
+                                             {forward, (forward + 180) % 360})
+        if direction is None:
+            direction = forward
+        self._depart(self.current_node, direction)
+        return 0 if direction == forward else 180
 
     def mark_last_branch_blocked(self):
         """අවසන් වරට ගිය මාර්ගය සහ බාධකය හමු වූ ස්ථානය අවහිර ලෙස සටහන් කරයි."""
@@ -103,10 +191,24 @@ class MazeNavigator:
         if self.last_move is not None:
             from_node, move_dir = self.last_move
             blocked_dir = move_dir
+            neighbor = self.adj.get(from_node, {}).get(move_dir)
+            if isinstance(neighbor, tuple):
+                reverse = (move_dir + 180) % 360
+                self.blocked_edges.add((neighbor, reverse))
+                self.adj[neighbor][reverse] = "BLOCKED"
             self.blocked_edges.add((from_node, move_dir))
             if from_node in self.adj:
                 self.adj[from_node][move_dir] = "BLOCKED"
         self.blocked_spots.append((self.x, self.y, blocked_dir))
+
+    def mark_last_branch_dead_end(self):
+        """ගල් බාධකයක් ලෙස නොසලකා අවසන් වූ මාර්ගයට අඩු ප්‍රමුඛතාවක් දෙයි."""
+        if self.last_move is not None:
+            node, direction = self.last_move
+            if self.adj.get(node, {}).get(direction) != "BLOCKED":
+                self.adj.setdefault(node, {})[direction] = "DEAD_END"
+        # Returning along the same branch must not create a junction self-link.
+        self.last_move = None
 
     def _bfs_next_dir_to_unexplored(self, start_node):
         """ගමන් වාර ගණන අනුව පිරිවැය සලකා නොගිය මාර්ගයකට යා යුතු පළමු දිශාව සොයයි."""
@@ -148,7 +250,8 @@ class MazeNavigator:
 
         return None
 
-    def choose_turn(self, can_left, can_straight, can_right, hunting_blue_or_yellow=False):
+    def choose_turn(self, can_left, can_straight, can_right, hunting_blue_or_yellow=False,
+                    target_color=None):
         """නොගිය හෝ අඩුවෙන් ගිය පිටවීමක් තෝරා හැරිය යුතු කෝණය සහ දිශාව ලබා දෙයි."""
         base_dir = self.snap_dir(self.heading_deg)
 
@@ -178,6 +281,14 @@ class MazeNavigator:
             dir_to_turn = {d: dir_to_turn[d] for d in safe_dirs}
 
         node = self.register_junction(available_dirs)
+        # The incoming road is a valid U-turn option even though IR looks forward.
+        reverse = (base_dir + 180) % 360
+        self.adj[node].setdefault(reverse, "VISITED")
+        available_dirs.append(reverse)
+        dir_to_turn[reverse] = (180, "BACK")
+        available_dirs = [d for d in available_dirs
+                          if (node, d) not in self.blocked_edges
+                          and self.adj[node].get(d) != "BLOCKED"]
 
         def branch_score(d):
             if (node, d) in self.blocked_edges or self.adj[node].get(d) == "BLOCKED":
@@ -186,6 +297,8 @@ class MazeNavigator:
             visits = self.edge_visits.get((node, d), 0)
             # අඩු ලකුණට වැඩි ප්‍රමුඛත්වයක්: පළමුව නොගිය මාර්ග, ඉන්පසු අඩුවෙන් ගිය මාර්ග
             base = 0 if state is None else 25
+            if state == "DEAD_END":
+                base = 75
             # නිල්/කහ ඉලක්ක සොයන විට උතුරට සහ නැගෙනහිරට වැඩි කැමැත්තක් දක්වයි
             dir_bias = 0
             if hunting_blue_or_yellow:
@@ -195,19 +308,64 @@ class MazeNavigator:
                     dir_bias = 5
             return base + (visits * 25) + dir_bias
 
-        if available_dirs:
-            chosen_dir = min(available_dirs, key=branch_score)
+        chosen_dir = self.route_to_checkpoint(node, target_color, available_dirs)
+        if chosen_dir is not None:
+            print(f"KNOWN TARGET ROUTE: {target_color} via {chosen_dir} degrees")
+        elif available_dirs:
+            # Returning to a known target/frontier can require a U-turn. A low
+            # reverse visit counter alone is not a reason to undo our last move.
+            unexplored = [d for d in available_dirs if self.adj[node].get(d) is None]
+            if unexplored:
+                chosen_dir = min(unexplored, key=branch_score)
+                reason = "NEW EXIT"
+            else:
+                chosen_dir = self.route_to_unexplored(node, available_dirs)
+                reason = "ROUTE TO UNEXPLORED EXIT"
+                if chosen_dir is None:
+                    onward = [d for d in available_dirs
+                              if d != reverse and self.adj[node].get(d) != "DEAD_END"]
+                    chosen_dir = min(onward or available_dirs, key=branch_score)
+                    reason = "EXPLORE ONWARD" if onward else "BACKTRACK"
+            print(f"{reason}: node={node}, direction={chosen_dir}, target={target_color}")
         else:
-            chosen_dir = base_dir
+            return None, "NO_SAFE_EXIT"
 
         # තෝරාගත් නව මාර්ගය නැවත නොගිය මාර්ගයක් ලෙස නොපෙනීමට "VISITED" ලෙස සලකුණු කරයි
         if self.adj[node].get(chosen_dir) is None:
             self.adj[node][chosen_dir] = "VISITED"
 
-        self.last_move = (node, chosen_dir)
-        self.edge_visits[(node, chosen_dir)] = self.edge_visits.get((node, chosen_dir), 0) + 1
+        self._depart(node, chosen_dir)
         turn_deg, label = dir_to_turn.get(chosen_dir, (0, "STRAIGHT"))
         return turn_deg, label
+
+    def route_to_unexplored(self, start, allowed_dirs):
+        """Find the nearest mapped junction with a genuinely untried exit."""
+        heap = [(0.0, 0, start, None)]
+        best = {start: 0.0}
+        counter = 0
+        while heap:
+            cost, _, node, first = heapq.heappop(heap)
+            if cost != best.get(node):
+                continue
+            exits = self.adj.get(node, {})
+            if node != start and any(value is None and (node, d) not in self.blocked_edges
+                                     for d, value in exits.items()):
+                return first
+            for direction, neighbor in exits.items():
+                if not isinstance(neighbor, tuple) or (node, direction) in self.blocked_edges:
+                    continue
+                if node == start and direction not in allowed_dirs:
+                    continue
+                length = self.edge_lengths.get((node, direction))
+                if length is None:
+                    continue
+                candidate = cost + length
+                if candidate < best.get(neighbor, float("inf")):
+                    best[neighbor] = candidate
+                    counter += 1
+                    heapq.heappush(heap, (candidate, counter, neighbor,
+                                         direction if first is None else first))
+        return None
 
 
 def get_line_error(ir_values):
@@ -347,6 +505,7 @@ def center_line_on_middle_ir(robot, step, left, right, left_enc, right_enc, ir, 
 def recover_from_rock(robot, step, left, right, left_enc, right_enc, ir, nav, front):
     """බාධකයෙන් පසුපසට ගොස්, යා හැකි මාර්ගයක් හමුවන තෙක් අංශක 90 බැගින් හරවයි."""
     start_dir = nav.snap_dir(nav.heading_deg)
+    nav.recovery_incoming_dir = None
 
     # ස්ථානයේම හැරවීමට පෙර රොබෝව බාධකයෙන් ඉවත් කිරීමට මීටර් 0.08ක් පසුපසට යයි
     back_rad = 0.08 / WHEEL_RADIUS
@@ -379,10 +538,12 @@ def recover_from_rock(robot, step, left, right, left_enc, right_enc, ir, nav, fr
         if has_clear_path(ir_vals, front_val):
             # ඉදිරි හන්දි නිවැරදිව හඳුනාගැනීමට කළු රේඛාව මැද IR සංවේදකය යටට ගෙන එයි
             center_line_on_middle_ir(robot, step, left, right, left_enc, right_enc, ir, nav)
-            break
+            nav.finish_rock_recovery()
+            return True
 
     # බාධකයෙන් පසු පැරණි මාර්ග සම්බන්ධතාවක් ඊළඟ හන්දියට බල නොපාන ලෙස එය මකා දමයි
     nav.last_move = None
+    return False
 
 
 def move_forward(robot, step, left, right, left_enc, right_enc, nav, distance_m):
@@ -399,6 +560,78 @@ def move_forward(robot, step, left, right, left_enc, right_enc, nav, distance_m)
 
     left.setVelocity(0.0)
     right.setVelocity(0.0)
+
+
+def recover_from_dead_end(robot, step, left, right, left_enc, right_enc, ir, nav):
+    """Confirm line loss, back up onto the track, then return along it."""
+    left.setVelocity(0.0)
+    right.setVelocity(0.0)
+    # A single noisy frame must not cause a U-turn. Stay still while checking.
+    for _ in range(4):
+        if robot.step(step) == -1:
+            return False
+        nav.update_odometry(left_enc.getValue(), right_enc.getValue())
+        _, active = get_line_error([sensor.getValue() for sensor in ir])
+        if active:
+            return True
+
+    print("DEAD END / LINE LOST: Backing up and searching for the return line.")
+    start_l, start_r = left_enc.getValue(), right_enc.getValue()
+    backed_up = False
+    # Bounded reverse: a stalled wheel must not leave the robot reversing forever.
+    for _ in range(max(1, math.ceil(2000 / step))):
+        left.setVelocity(-2.0)
+        right.setVelocity(-2.0)
+        if robot.step(step) == -1:
+            break
+        nav.update_odometry(left_enc.getValue(), right_enc.getValue())
+        distance = (abs(left_enc.getValue() - start_l)
+                    + abs(right_enc.getValue() - start_r)) * WHEEL_RADIUS / 2
+        if distance >= 0.10:
+            backed_up = True
+            break
+    left.setVelocity(0.0)
+    right.setVelocity(0.0)
+    if not backed_up:
+        return False
+
+    # Physical heading can differ from the cardinal map heading after PD steering.
+    # Search the whole backward semicircle instead of assuming an exact half-turn
+    # followed by a time-based ~10-degree correction will put the IR over the line.
+    start_l, start_r = left_enc.getValue(), right_enc.getValue()
+    return_heading = (nav.snap_dir(nav.heading_deg) + 180) % 360
+    stable_frames = 0
+    try:
+        for _ in range(max(1, math.ceil(8000 / step))):
+            angle = math.degrees(((right_enc.getValue() - start_r)
+                                  - (left_enc.getValue() - start_l))
+                                 * WHEEL_RADIUS / AXLE_LENGTH)
+            if angle > 270:
+                break
+            values = [sensor.getValue() for sensor in ir]
+            # Stop and confirm the center sensor for three frames. Ignore zero /
+            # invalid readings and do not accept the outbound line before 90 deg.
+            if angle >= 90 and 10.0 < values[3] < BLACK_THRESH:
+                left.setVelocity(0.0)
+                right.setVelocity(0.0)
+                stable_frames += 1
+                if stable_frames >= 3:
+                    nav.heading_deg = return_heading
+                    nav.mark_last_branch_dead_end()
+                    print(f"RETURN LINE FOUND: recovery turn={angle:.1f} degrees")
+                    return True
+            else:
+                stable_frames = 0
+                left.setVelocity(-1.5)
+                right.setVelocity(1.5)
+            if robot.step(step) == -1:
+                return False
+            nav.update_odometry(left_enc.getValue(), right_enc.getValue())
+        print(f"RETURN SEARCH EXHAUSTED: turn={angle:.1f}, IR={values}")
+        return False
+    finally:
+        left.setVelocity(0.0)
+        right.setVelocity(0.0)
 
 
 def main():
@@ -434,6 +667,7 @@ def main():
     stable_color_frames = 0
     last_seen_color = "GROUND"
     mission_complete = False
+    recovery_failed = False
     led.set(LED_COLORS[TARGET_SEQUENCE[target_idx]])
 
     # රේඛාව අනුගමනය කිරීමේ PD (අනුපාතික-ව්‍යුත්පන්න) පාලකයේ සැකසුම්
@@ -442,12 +676,13 @@ def main():
     base_speed = 4.2
     last_error = 0.0
     rock_cooldown = 0
+    last_junction_distance = -float("inf")
 
     while robot.step(step) != -1:
         nav.update_odometry(left_enc.getValue(), right_enc.getValue())
 
         # කහ checkpoint එකට ළඟා වූ පසු රෝද දෙකම නවතා තබයි
-        if mission_complete:
+        if mission_complete or recovery_failed:
             left.setVelocity(0.0)
             right.setVelocity(0.0)
             continue
@@ -461,6 +696,7 @@ def main():
 
         # බිමේ වර්ණය කැමරා මඟින් පරීක්ෂා කර checkpoint අනුපිළිවෙළ සහ LED යාවත්කාලීන කරයි
         floor_color = detect_floor_color(color_left, color_right)
+        checkpoint_event = False
         if floor_color != "GROUND":
             if floor_color == last_seen_color:
                 stable_color_frames += 1
@@ -469,6 +705,10 @@ def main():
                 stable_color_frames = 1
 
             current_target = TARGET_SEQUENCE[target_idx]
+            if stable_color_frames == 5:
+                nav.remember_checkpoint(floor_color)
+                checkpoint_event = True
+                print(f"CHECKPOINT MAPPED: {floor_color}")
             if stable_color_frames == 5 and floor_color == current_target:
                 print(f"CHECKPOINT CONFIRMED: {floor_color} ({target_idx + 1}/4)")
                 if current_target == "YELLOW":
@@ -494,13 +734,25 @@ def main():
             left.setVelocity(0.0)
             right.setVelocity(0.0)
             nav.mark_last_branch_blocked()
-            recover_from_rock(robot, step, left, right, left_enc, right_enc, ir, nav, front)
+            recovery_failed = not recover_from_rock(
+                robot, step, left, right, left_enc, right_enc, ir, nav, front
+            )
+            if recovery_failed:
+                print("ROCK RECOVERY FAILED: No clear return line; stopped. Reset to retry.")
             rock_cooldown = 100
             last_error = 0.0
             continue
 
+        if checkpoint_event:
+            angle = nav.checkpoint_departure(TARGET_SEQUENCE[target_idx])
+            if angle:
+                print(f"KNOWN TARGET ROUTE: returning to {TARGET_SEQUENCE[target_idx]}")
+                turn_angle(robot, step, left, right, left_enc, right_enc, nav, angle)
+                last_error = 0.0
+                continue
+
         # කහ නොවන checkpoint එකක් මත වුවද අසල හන්දි සහ මාර්ග සිතියම්ගත කරයි
-        if floor_color != "YELLOW":
+        if nav.travel_distance - last_junction_distance >= 0.20:
             can_left = ir_vals[0] < BLACK_THRESH and ir_vals[1] < BLACK_THRESH
             can_right = ir_vals[5] < BLACK_THRESH and ir_vals[6] < BLACK_THRESH
 
@@ -512,31 +764,28 @@ def main():
 
                 hunting_blue_or_yellow = target_idx >= 2
                 turn_deg, label = nav.choose_turn(
-                    can_left, can_straight, can_right, hunting_blue_or_yellow=hunting_blue_or_yellow
+                    can_left, can_straight, can_right, hunting_blue_or_yellow=hunting_blue_or_yellow,
+                    target_color=TARGET_SEQUENCE[target_idx]
                 )
+                last_junction_distance = nav.travel_distance
+                if turn_deg is None:
+                    left.setVelocity(0.0)
+                    right.setVelocity(0.0)
+                    recovery_failed = True
+                    print("NAVIGATION STOPPED: No safe junction exit.")
+                    continue
                 turn_angle(robot, step, left, right, left_enc, right_enc, nav, turn_deg)
                 last_error = 0.0
                 continue
 
-        # සියලු IR සංවේදකවලට රේඛාව නොපෙනේ නම්, ස්ථානයේම හරවා නැවත සොයයි
+        # රේඛාව අවසන් වූ විට ගලක් අවශ්‍ය නැතිව ආපසු හැරෙයි.
         error, active = get_line_error(ir_vals)
         if active == 0:
-            found = False
-            for sweep_dir, max_steps in [(1.0, 25), (-1.0, 50), (1.0, 25)]:
-                for _ in range(max_steps):
-                    if robot.step(step) == -1:
-                        return 0
-                    nav.update_odometry(left_enc.getValue(), right_enc.getValue())
-                    check_ir = [s.getValue() for s in ir]
-                    if min(check_ir[2], check_ir[3], check_ir[4]) < BLACK_THRESH:
-                        found = True
-                        break
-                    left.setVelocity(-2.0 * sweep_dir)
-                    right.setVelocity(2.0 * sweep_dir)
-                if found:
-                    break
-            left.setVelocity(0.0)
-            right.setVelocity(0.0)
+            recovery_failed = not recover_from_dead_end(
+                robot, step, left, right, left_enc, right_enc, ir, nav
+            )
+            if recovery_failed:
+                print("RECOVERY FAILED: No return line found; stopped. Reset to retry.")
             last_error = 0.0
             continue
 
