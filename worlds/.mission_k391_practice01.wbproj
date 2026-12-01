@@ -9,7 +9,7 @@ textFiles: 0 "controllers/ello_starter/ello_starter.py"
 consoles: Console:All:All
 renderingDevicePerspectives: eLLo:checkpoint_color_left;1;1;0;0
 renderingDevicePerspectives: eLLo:checkpoint_color_right;1;1;0;0
-renderingDevicePerspectives: eLLo:down_camera;1;1;0;0
+renderingDevicePerspectives: eLLo:down_camera;0;1;0;0
 renderingDevicePerspectives: eLLo:front_camera;0;1;0;0
 renderingDevicePerspectives: eLLo:line_center_camera;1;2;0;0
 renderingDevicePerspectives: eLLo:line_left_camera;1;2;0;0

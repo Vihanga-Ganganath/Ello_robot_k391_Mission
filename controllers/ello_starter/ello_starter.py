@@ -3,6 +3,64 @@ from controller import Robot, Camera
 import heapq
 import math
 import sys
+import json
+import os
+
+# Event-only diagnostics. Set False or pass --no-dev for normal runs.
+DEV_MODE = True
+
+
+class DevLogger:
+    """Read sensors only at decision events; never advance the simulation."""
+    def __init__(self, nav, readers, enabled=False, sink=None):
+        self.nav, self.readers, self.enabled = nav, readers, enabled
+        self.sink = sink if sink is not None else print
+        self.sequence = 0
+
+    @staticmethod
+    def clean(value):
+        if isinstance(value, float):
+            return round(value, 5) if math.isfinite(value) else None
+        if isinstance(value, dict):
+            return {str(k): DevLogger.clean(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple, set)):
+            return [DevLogger.clean(v) for v in value]
+        return value
+
+    def emit(self, event, **decision):
+        if not self.enabled:
+            return
+        values, errors = {}, {}
+        for name, reader in self.readers.items():
+            try:
+                values[name] = reader()
+            except Exception as exc:
+                values[name] = None
+                errors[name] = type(exc).__name__
+        ir = values.get("ir")
+        if ir is not None:
+            values["line_error"], values["active_count"] = get_line_error(ir)
+            values["black_mask"] = [v < BLACK_THRESH for v in ir]
+            values["invalid_ir"] = [i for i, v in enumerate(ir) if not math.isfinite(v) or v <= 10]
+        self.sequence += 1
+        nav = self.nav
+        record = dict(event=event, seq=self.sequence, target=nav.debug_target,
+                      pose_estimate=dict(x_m=nav.x, y_m=nav.y, heading_deg=nav.heading_deg),
+                      node=nav.current_node, last_move=nav.last_move,
+                      travel_m=nav.travel_distance, map_revision=nav.map_revision,
+                      routes_revision=nav.routes_revision, readings=values, decision=decision)
+        if errors:
+            record["read_errors"] = errors
+        self.sink("[DEV] " + json.dumps(self.clean(record), separators=(",", ":"), allow_nan=False))
+
+
+def dev_mode_enabled(args=None):
+    args = sys.argv[1:] if args is None else args
+    if "--no-dev" in args:
+        return False
+    if "--dev" in args:
+        return True
+    return os.environ.get("ELLO_DEV_MODE", str(int(DEV_MODE))).lower() in ("1", "true", "yes", "on")
 
 # ROBOT_SPEC.md හි eLLo රොබෝවේ භෞතික ප්‍රමාණ සහ ආරක්ෂිත වේග සීමා
 WHEEL_RADIUS = 0.10       # රෝදයේ අරය (මීටර්)
@@ -54,6 +112,12 @@ class MazeNavigator:
         self.route_tables = {}          # color -> node -> (next direction, remaining metres)
         self.map_revision = 0
         self.routes_revision = -1
+        self.dev = None
+        self.debug_target = TARGET_SEQUENCE[0]
+
+    def debug(self, event, **details):
+        if self.dev is not None:
+            self.dev.emit(event, **details)
 
     def _map_changed(self):
         self.map_revision += 1
@@ -253,6 +317,7 @@ class MazeNavigator:
             tables[color] = table
         self.route_tables = tables
         self.routes_revision = self.map_revision
+        self.debug("route_tables_rebuilt", entries={color: len(table) for color, table in tables.items()})
 
     def route_to_checkpoint(self, start, color, allowed_dirs=None):
         self.refresh_route_tables()
@@ -302,6 +367,9 @@ class MazeNavigator:
                                              {forward, (forward + 180) % 360})
         if direction is None:
             direction = forward
+        self.debug("checkpoint_departure", target=target, direction=direction,
+                   turn_deg=0 if direction == forward else 180,
+                   cached_route=self.route_tables.get(target, {}).get(self.current_node))
         self._depart(self.current_node, direction)
         return 0 if direction == forward else 180
 
@@ -321,6 +389,7 @@ class MazeNavigator:
             if from_node in self.adj:
                 self.adj[from_node][move_dir] = "BLOCKED"
         self.blocked_spots.append((self.x, self.y, blocked_dir))
+        self.debug("branch_blocked", direction=blocked_dir, blocked_edges=list(self.blocked_edges))
 
     def mark_last_branch_dead_end(self):
         """ගල් බාධකයක් ලෙස නොසලකා අවසන් වූ මාර්ගයට අඩු ප්‍රමුඛතාවක් දෙයි."""
@@ -432,6 +501,7 @@ class MazeNavigator:
 
         chosen_dir = self.route_to_checkpoint(node, target_color, available_dirs)
         if chosen_dir is not None:
+            reason = "KNOWN_TARGET_ROUTE"
             print(f"KNOWN TARGET ROUTE: {target_color} via {chosen_dir} degrees")
         elif available_dirs:
             # Returning to a known target/frontier can require a U-turn. A low
@@ -450,7 +520,17 @@ class MazeNavigator:
                     reason = "EXPLORE ONWARD" if onward else "BACKTRACK"
             print(f"{reason}: node={node}, direction={chosen_dir}, target={target_color}")
         else:
+            self.debug("junction_decision", reason="NO_SAFE_EXIT", available_dirs=available_dirs)
             return None, "NO_SAFE_EXIT"
+
+        if self.dev is not None and self.dev.enabled:
+            self.debug("junction_decision", reason=reason, chosen_dir=chosen_dir,
+                       turn_deg=dir_to_turn[chosen_dir][0], available_dirs=available_dirs,
+                       near_blocked_dirs=sorted(near_blocked_dirs),
+                       candidates=[dict(direction=d, state=self.adj[node].get(d),
+                                        visits=self.edge_visits.get((node, d), 0), score=branch_score(d))
+                                   for d in dir_to_turn],
+                       cached_route=self.route_tables.get(target_color, {}).get(node))
 
         # තෝරාගත් නව මාර්ගය නැවත නොගිය මාර්ගයක් ලෙස නොපෙනීමට "VISITED" ලෙස සලකුණු කරයි
         if self.adj[node].get(chosen_dir) is None:
