@@ -24,6 +24,8 @@ Autonomous navigation controller for **eLLo** in **Webots R2025a**, developed to
 
 ## 3. Navigation Architecture & Algorithms
 
+Additional practice: [four hackathon stress-test worlds and run checklist](docs/TEST_WORLDS.md).
+
 ### A. Line Tracking & Line Re-Acquisition
 - **Weighted PD Line Follower:** Uses the 7 downward IR sensors (`ir_line_0` to `ir_line_6`) with symmetric weights `[-3, -2, -1, 0, 1, 2, 3]`. Reflectance values are inverted (`220.0 - v`) so the black line produces a stronger signal than the brown ground, and a Proportional-Derivative controller (`Kp = 2.5`, `Kd = 1.0`) adjusts left and right wheel speeds smoothly.
 - **Line-Loss Sweep Recovery:** If all 7 IR sensors lose the black line (`active == 0`), the robot performs a bounded left-right-left in-place sweep until one of the center IR sensors (`ir_line_2`, `ir_line_3`, `ir_line_4`) reacquires the track.

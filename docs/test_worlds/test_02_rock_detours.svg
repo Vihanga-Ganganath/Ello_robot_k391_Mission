@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="800" viewBox="0 0 960 800">
+<rect width="960" height="800" fill="#faf7f2"/>
+<text x="60" y="28" font-family="sans-serif" font-size="20">Blocked shortcuts and safe detours</text>
+<rect x="60" y="50" width="840" height="672" fill="#aa7556"/>
+<rect x="328.8" y="570.8" width="50.4" height="50.4" fill="green"/>
+<rect x="706.8" y="255.8" width="50.4" height="50.4" fill="red"/>
+<rect x="580.8" y="150.8" width="50.4" height="50.4" fill="blue"/>
+<rect x="202.8" y="255.8" width="50.4" height="50.4" fill="yellow"/>
+<path d="M130.0,596.0 L228.0,596.0" stroke="#111" stroke-width="2.8" fill="none"/>
+<path d="M228.0,596.0 L480,596.0" stroke="#111" stroke-width="2.8" fill="none"/>
+<path d="M480,596.0 L732.0,596.0" stroke="#111" stroke-width="2.8" fill="none"/>
+<path d="M228.0,386.0 L480,386.0" stroke="#111" stroke-width="2.8" fill="none"/>
+<path d="M480,386.0 L732.0,386.0" stroke="#111" stroke-width="2.8" fill="none"/>
+<path d="M228.0,176.0 L480,176.0" stroke="#111" stroke-width="2.8" fill="none"/>
+<path d="M480,176.0 L732.0,176.0" stroke="#111" stroke-width="2.8" fill="none"/>
+<path d="M228.0,596.0 L228.0,386.0" stroke="#111" stroke-width="2.8" fill="none"/>
+<path d="M228.0,386.0 L228.0,176.0" stroke="#111" stroke-width="2.8" fill="none"/>
+<path d="M480,596.0 L480,386.0" stroke="#111" stroke-width="2.8" fill="none"/>
+<path d="M480,386.0 L480,176.0" stroke="#111" stroke-width="2.8" fill="none"/>
+<path d="M732.0,596.0 L732.0,386.0" stroke="#111" stroke-width="2.8" fill="none"/>
+<path d="M732.0,386.0 L732.0,176.0" stroke="#111" stroke-width="2.8" fill="none"/>
+<circle cx="480" cy="491.0" r="18.2" fill="#593b31" stroke="white"/>
+<circle cx="606.0" cy="386.0" r="18.2" fill="#593b31" stroke="white"/>
+<circle cx="354.0" cy="176.0" r="18.2" fill="#593b31" stroke="white"/>
+<circle cx="536.0" cy="491.0" r="12.6" fill="#593b31" stroke="white"/>
+<text x="130.0" y="565.0" text-anchor="middle" font-family="sans-serif" font-size="13" fill="white">START →</text>
+<text x="354.0" y="565.0" text-anchor="middle" font-family="sans-serif" font-size="13" fill="white">GREEN</text>
+<text x="732.0" y="250.0" text-anchor="middle" font-family="sans-serif" font-size="13" fill="white">RED</text>
+<text x="606.0" y="145.0" text-anchor="middle" font-family="sans-serif" font-size="13" fill="white">BLUE</text>
+<text x="228.0" y="250.0" text-anchor="middle" font-family="sans-serif" font-size="13" fill="white">YELLOW</text>
+<text x="60" y="760" font-family="sans-serif" font-size="15">Required: GREEN → RED → BLUE → YELLOW. Brown circles: solid rocks.</text></svg>
