@@ -32,12 +32,20 @@ Additional practice: [four hackathon stress-test worlds and run checklist](docs/
 
 ### B. Junction Detection, Odometry & Live Graph Mapping
 - **Junction Alignment:** Side branches are detected when the outer IR pairs (`ir_line_0` & `ir_line_1` for left, `ir_line_5` & `ir_line_6` for right) drop below `BLACK_THRESH` (`140.0`). Because the IR array sits `0.13 m` ahead of the wheel axle, eLLo drives forward `0.13 m` to center its turning axis on the junction and checks `ir_line_2..4` to confirm whether a straight path exists.
-- **Odometry & Grid-Snapped Node Recording:** Wheel encoder deltas (`left_wheel_encoder`, `right_wheel_encoder`) and logical cardinal headings (`0°` East, `90°` North, `180°` West, `270°` South) are integrated to track `(x, y)` position. Coordinates are quantized onto a `0.60 m` grid (`round(x / 0.60), round(y / 0.60)`) to prevent odometry drift from creating duplicate nodes for the same physical intersection.
+- **Odometry & Junction Identity:** Encoder distance and logical cardinal headings estimate `(x, y)`. A known incoming connection, compatible observed exits, and segment length can identify its expected destination despite up to 0.80 m of position drift. Otherwise a unique, compatible junction within 0.30 m may match; ambiguous candidates are kept separate. Matches re-anchor odometry. The 0.60 m grid is only an initial ID label: conflicting junctions receive distinct IDs. Stable checkpoint entries also re-anchor odometry when revisited from the same direction; opposite entry sides are stored separately. These are conservative heuristics, not a guarantee against all drift or perceptual ambiguity.
 - **Bidirectional Graph Construction (`MazeNavigator`):** Each junction stores available cardinal exits as `None` (unexplored), `"VISITED"`, `"BLOCKED"`, or a connected neighbor tuple `(nx, ny)`. Whenever eLLo reaches a new node via `last_move = (prev_node, prev_dir)`, both the forward edge and the reverse edge `(prev_dir + 180) % 360` are linked in the adjacency map.
 
 ### C. Branch Selection & Penalty Strategy
 When the next target has been seen and is reachable through mapped roads,
-`route_to_checkpoint()` uses Dijkstra with encoder-measured segment lengths.
+`route_to_checkpoint()` reads a cached `(next_direction, remaining_metres)` entry.
+One reverse Dijkstra per known color computes entries for every reachable node,
+using encoder-measured segment lengths. `route_tables[color][node]` exposes them;
+the target has `(None, 0)` and unreachable nodes have no entry. Graph/target changes
+invalidate the tables and the next route decision rebuilds them once for all
+known colors. Repeated unchanged queries do not search the graph. If sensors
+cannot see the cached first exit, a constrained search looks for a usable alternate
+without assuming a route through that exit; `CACHED EXIT UNAVAILABLE` identifies
+this condition in the console.
 This selects the shortest **estimated distance in the known map**, not a
 guaranteed fastest-time route through undiscovered roads. An incoming road is
 available as a U-turn. If no known target route exists, exploration uses the
@@ -68,7 +76,7 @@ $$\text{Score}(d) = \text{BaseStateCost} + (\text{EdgeVisits} \times 25) + \text
 
 ### E. Checkpoint Recognition & Mission Completion
 - **Checkpoint Memory:** Every color confirmed for five consecutive frames is recorded, even out of order. Named checkpoint waypoints split roads between junctions, retain the first observed odometry position and connect traversed segments in both directions. Mission progress still requires GREEN → RED → BLUE → YELLOW. At a newly completed checkpoint, a known next target can trigger an immediate U-turn rather than waiting for another junction. Memory is kept in RAM during the run and resets with the controller.
-- **Planner Cost:** Graph search runs only at junction decisions and stable checkpoint entries. The regular sensor loop adds only constant-time distance accounting, without graph searches or disk writes. Motor speed and PD gains are unchanged. A 0.20 m travel guard prevents the same junction triggering again immediately after a turn. Junction IDs still use the existing 0.60 m snapping, so odometry drift and node aliasing remain limitations.
+- **Planner Cost:** Color tables rebuild only after mapped connections, distances, blocked/dead-end states or known colors change, at the next decision. Storage is at most four entries per mapped node. Exploration searches and the unavailable-exit fallback also run only at decisions. The regular sensor loop adds only constant-time distance accounting, without graph searches or disk writes. Motor speed and PD gains are unchanged. A 0.20 m travel guard prevents the same junction triggering again immediately after a turn.
 - **Lighting-Invariant Color Classification:** Both downward floor cameras (`checkpoint_color_left` and `checkpoint_color_right`) sample their center `4 × 4` pixels and normalize RGB channels (`r / total`, `g / total`, `b / total`) to distinguish **GREEN**, **RED**, **BLUE**, and **YELLOW** from dark shadows and brown terrain.
 - **Dual-Camera Agreement & Debouncing:** A color is accepted only when both cameras agree for `5` consecutive frames and matches the current target in `["GREEN", "RED", "BLUE", "YELLOW"]`. Out-of-order pads are ignored without advancing progress.
 - **Final Stop:** Upon confirming **YELLOW**, eLLo drives forward `0.30 m` so its entire ground footprint rests inside the pad, sets both wheel velocities to `0.0 rad/s`, and logs `MISSION COMPLETE`.

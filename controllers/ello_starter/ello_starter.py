@@ -48,6 +48,55 @@ class MazeNavigator:
         self.travel_distance = 0.0
         self.departure_distance = 0.0
         self.recovery_incoming_dir = None
+        self.junction_positions = {}
+        self.junction_exits = {}
+        self.checkpoint_entries = {}
+        self.route_tables = {}          # color -> node -> (next direction, remaining metres)
+        self.map_revision = 0
+        self.routes_revision = -1
+
+    def _map_changed(self):
+        self.map_revision += 1
+
+    def _identify_junction(self, available_dirs):
+        """Match topology and measured travel before using nearby coordinates."""
+        observed = set(available_dirs) | {(self.snap_dir(self.heading_deg) + 180) % 360}
+        previous = self.last_move[0] if self.last_move else None
+        travelled = self.travel_distance - self.departure_distance
+
+        def compatible(node):
+            known = self.junction_exits.get(node, set())
+            return observed <= known and len(observed & known) >= 2
+
+        match = None
+        if self.last_move is not None:
+            expected = self.adj.get(previous, {}).get(self.last_move[1])
+            length = self.edge_lengths.get(self.last_move)
+            if expected in self.junction_positions and length is not None:
+                tolerance = max(.25, .15 * length)
+                if previous in self.checkpoints.values():
+                    tolerance += .72  # Opposite pad-entry sides are different points.
+                if (compatible(expected) and abs(travelled - length) <= tolerance
+                        and math.dist((self.x, self.y), self.junction_positions[expected]) <= .8):
+                    match = expected
+        if match is None:
+            candidates = sorted((math.dist((self.x, self.y), position), repr(node), node)
+                                for node, position in self.junction_positions.items()
+                                if compatible(node) and not (node == previous and travelled > .2)
+                                and math.dist((self.x, self.y), position) <= .30)
+            if candidates and (len(candidates) == 1 or candidates[1][0] - candidates[0][0] > .12):
+                match = candidates[0][2]
+        if match is not None:
+            drift = math.dist((self.x, self.y), self.junction_positions[match])
+            self.x, self.y = self.junction_positions[match]
+            if drift > .15:
+                print(f"JUNCTION RELOCALIZED: node={match}, correction={drift:.2f}m")
+            return match, observed
+        node = self.snap_node()
+        if node in self.junction_positions:
+            node = ("junction", len(self.junction_positions))
+        self.junction_positions[node] = (self.x, self.y)
+        return node, observed
 
     def reset_encoders(self, l_val, r_val):
         """පළමු ස්ථාන ගණනය නිවැරදිව ඇරඹීමට encoder වල ආරම්භක අගයන් සකසයි."""
@@ -78,11 +127,13 @@ class MazeNavigator:
 
     def register_junction(self, available_dirs):
         """දැනට ඇති හන්දිය සිතියමට එක්කර, කලින් ගිය මාර්ගය එයට සම්බන්ධ කරයි."""
-        node = self.snap_node()
+        node, observed = self._identify_junction(available_dirs)
+        self.junction_exits.setdefault(node, set()).update(observed)
         self.visited_nodes.add(node)
 
         if node not in self.adj:
             self.adj[node] = {}
+            self._map_changed()
 
         # අලුතින් හඳුනාගත් සහ අවහිර නොවූ පිටවීම් නොගිය මාර්ග ලෙස සලකුණු කරයි
         for d in available_dirs:
@@ -119,10 +170,24 @@ class MazeNavigator:
         if (node, reverse) in self.blocked_edges:
             return
         length = max(0.01, self.travel_distance - self.departure_distance)
+        # Retain the first measurement: opposite pad entry edges differ in position.
+        old = self.adj.get(previous, {}).get(direction)
+        if old == node:
+            length = self.edge_lengths.get((previous, direction), length)
+        # Remove stale reciprocal links if a newly observed waypoint splits a road.
+        for origin, d, destination in ((previous, direction, node), (node, reverse, previous)):
+            old_neighbor = self.adj.get(origin, {}).get(d)
+            back = (d + 180) % 360
+            if isinstance(old_neighbor, tuple) and old_neighbor != destination:
+                if self.adj.get(old_neighbor, {}).get(back) == origin:
+                    self.adj[old_neighbor][back] = "VISITED"
+                    self.edge_lengths.pop((old_neighbor, back), None)
+        if (old != node or self.adj.get(node, {}).get(reverse) != previous
+                or self.edge_lengths.get((previous, direction)) != length
+                or self.edge_lengths.get((node, reverse)) != length):
+            self._map_changed()
         self.adj.setdefault(previous, {})[direction] = node
         self.adj.setdefault(node, {})[reverse] = previous
-        # Retain the first measurement: opposite pad entry edges differ in position.
-        length = self.edge_lengths.get((previous, direction), length)
         self.edge_lengths[(previous, direction)] = length
         self.edge_lengths[(node, reverse)] = length
 
@@ -138,15 +203,70 @@ class MazeNavigator:
 
     def remember_checkpoint(self, color):
         """Called once per stable pad entry, never for each line-following frame."""
+        if color not in self.checkpoints:
+            self._map_changed()
         node = self.checkpoints.setdefault(color, ("checkpoint", color))
         self.checkpoint_positions.setdefault(color, (self.x, self.y))
         direction = self.snap_dir(self.heading_deg)
+        entry = (color, direction)
+        if entry in self.checkpoint_entries:
+            position = self.checkpoint_entries[entry]
+            if math.dist((self.x, self.y), position) <= .8:
+                self.x, self.y = position
+        else:
+            self.checkpoint_entries[entry] = (self.x, self.y)
         self.adj.setdefault(node, {}).setdefault(direction, None)
         self._connect_arrival(node)
         self.current_node = node
         return node
 
+    def refresh_route_tables(self):
+        """One reversed Dijkstra per known color, only after graph changes."""
+        if self.routes_revision == self.map_revision:
+            return
+        if not self.checkpoints:
+            self.route_tables = {}
+            self.routes_revision = self.map_revision
+            return
+        incoming = {}
+        for node, exits in self.adj.items():
+            for direction, neighbor in exits.items():
+                length = self.edge_lengths.get((node, direction))
+                if (isinstance(neighbor, tuple) and (node, direction) not in self.blocked_edges
+                        and length is not None and math.isfinite(length) and length > 0):
+                    incoming.setdefault(neighbor, []).append((node, direction, length))
+        tables = {}
+        for color, target in self.checkpoints.items():
+            table = {target: (None, 0.0)}
+            heap = [(0.0, 0, target)]
+            counter = 0
+            while heap:
+                cost, _, node = heapq.heappop(heap)
+                if cost != table[node][1]:
+                    continue
+                for previous, direction, length in incoming.get(node, []):
+                    candidate = cost + length
+                    if candidate < table.get(previous, (None, float("inf")))[1]:
+                        table[previous] = (direction, candidate)
+                        counter += 1
+                        heapq.heappush(heap, (candidate, counter, previous))
+            tables[color] = table
+        self.route_tables = tables
+        self.routes_revision = self.map_revision
+
     def route_to_checkpoint(self, start, color, allowed_dirs=None):
+        self.refresh_route_tables()
+        entry = self.route_tables.get(color, {}).get(start)
+        if entry is None or entry[0] is None:
+            return None
+        if allowed_dirs is None or entry[0] in allowed_dirs:
+            return entry[0]
+        # If sensors cannot see the cached first exit, do a constrained search.
+        # Merely choosing another neighbor from the table could route back here.
+        print(f"CACHED EXIT UNAVAILABLE: node={start}, target={color}, direction={entry[0]}")
+        return self._search_checkpoint_route(start, color, allowed_dirs)
+
+    def _search_checkpoint_route(self, start, color, allowed_dirs=None):
         """Dijkstra on measured, nonnegative distances; only called at decisions."""
         target = self.checkpoints.get(color)
         if target is None or target == start:
@@ -187,6 +307,7 @@ class MazeNavigator:
 
     def mark_last_branch_blocked(self):
         """අවසන් වරට ගිය මාර්ගය සහ බාධකය හමු වූ ස්ථානය අවහිර ලෙස සටහන් කරයි."""
+        self._map_changed()
         blocked_dir = self.snap_dir(self.heading_deg)
         if self.last_move is not None:
             from_node, move_dir = self.last_move
@@ -203,6 +324,7 @@ class MazeNavigator:
 
     def mark_last_branch_dead_end(self):
         """ගල් බාධකයක් ලෙස නොසලකා අවසන් වූ මාර්ගයට අඩු ප්‍රමුඛතාවක් දෙයි."""
+        self._map_changed()
         if self.last_move is not None:
             node, direction = self.last_move
             if self.adj.get(node, {}).get(direction) != "BLOCKED":
