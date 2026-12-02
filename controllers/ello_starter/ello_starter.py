@@ -704,48 +704,105 @@ def center_line_on_middle_ir(robot, step, left, right, left_enc, right_enc, ir, 
     right.setVelocity(0.0)
 
 
-def recover_from_rock(robot, step, left, right, left_enc, right_enc, ir, nav, front):
-    """බාධකයෙන් පසුපසට ගොස්, යා හැකි මාර්ගයක් හමුවන තෙක් අංශක 90 බැගින් හරවයි."""
-    start_dir = nav.snap_dir(nav.heading_deg)
+def recover_from_rock(robot, step, left, right, left_enc, right_enc, ir, nav, front,
+                      target_color=None):
+    """Reverse along the line to a junction; turn only after axle alignment."""
     nav.recovery_incoming_dir = None
-
-    # ස්ථානයේම හැරවීමට පෙර රොබෝව බාධකයෙන් ඉවත් කිරීමට මීටර් 0.08ක් පසුපසට යයි
-    back_rad = 0.08 / WHEEL_RADIUS
-    start_l = left_enc.getValue()
-    while robot.step(step) != -1:
-        nav.update_odometry(left_enc.getValue(), right_enc.getValue())
-        if abs(left_enc.getValue() - start_l) >= back_rad:
-            break
-        left.setVelocity(-3.0)
-        right.setVelocity(-3.0)
-
-    left.setVelocity(0.0)
-    right.setVelocity(0.0)
-
-    # එක් දිශාවක මාර්ගයක් නොපෙනේ නම් තවත් අංශක 90ක් හරවා නැවත පරීක්ෂා කරයි
-    current_dir = start_dir
-    for step_idx in range(1, 5):
-        turn_angle(robot, step, left, right, left_enc, right_enc, nav, 90)
-        current_dir = (start_dir + step_idx * 90) % 360
-        nav.heading_deg = current_dir
-
-        # නව දිශාවේ IR සහ ඉදිරි බාධක සංවේදක අගයන් ලබා ගැනීමට simulation පියවරක් ගනී
-        if robot.step(step) == -1:
-            return
-        nav.update_odometry(left_enc.getValue(), right_enc.getValue())
-
-        ir_vals = [s.getValue() for s in ir]
-        front_val = front.getValue()
-
-        if has_clear_path(ir_vals, front_val):
-            # ඉදිරි හන්දි නිවැරදිව හඳුනාගැනීමට කළු රේඛාව මැද IR සංවේදකය යටට ගෙන එයි
-            center_line_on_middle_ir(robot, step, left, right, left_enc, right_enc, ir, nav)
-            nav.finish_rock_recovery()
-            return True
-
-    # බාධකයෙන් පසු පැරණි මාර්ග සම්බන්ධතාවක් ඊළඟ හන්දියට බල නොපාන ලෙස එය මකා දමයි
+    # No invented connection from the blocked departure to the returned junction.
     nav.last_move = None
-    return False
+    initial_l, initial_r = left_enc.getValue(), right_enc.getValue()
+    start_distance = nav.travel_distance
+    progress_distance = start_distance
+    stalled_ms = lost_ms = stable_frames = 0
+    can_left = can_right = False
+    reverse_line_seen = False
+    print("ROCK RECOVERY: Reversing to the previous junction.")
+    try:
+        # 30 seconds / 5 metres bounds this manoeuvre if junction detection fails.
+        for _ in range(max(1, math.ceil(30000 / step))):
+            values = [sensor.getValue() for sensor in ir]
+            black = [10.0 < value < BLACK_THRESH for value in values]
+            side_left = black[0] and black[1]
+            side_right = black[5] and black[6]
+            reversed_distance = nav.travel_distance - start_distance
+            if any(black[2:5]) and not (side_left or side_right):
+                reverse_line_seen = True
+            # Do not mistake the IR pattern already under the robot at the rock
+            # (or a wide colored pad) for a newly reached junction. First back
+            # away on the narrow line, then accept a fresh side-branch pattern.
+            if (reversed_distance >= .18 and reverse_line_seen
+                    and (side_left or side_right) and any(black[2:5])):
+                if stable_frames == 0:
+                    detected_distance = nav.travel_distance
+                stable_frames += 1
+                can_left |= side_left
+                can_right |= side_right
+                if stable_frames >= 3:
+                    break
+            else:
+                stable_frames = 0
+                can_left = can_right = False
+            if nav.travel_distance - start_distance > 5.0:
+                return False
+            lost_ms = 0 if any(black) else lost_ms + step
+            if lost_ms >= 400:
+                print("ROCK RECOVERY STOP: Reverse line lost.")
+                return False
+            error, _ = get_line_error(values)
+            yaw_error = math.degrees(((right_enc.getValue() - initial_r) - (left_enc.getValue() - initial_l)) * WHEEL_RADIUS / AXLE_LENGTH)
+            # Reverse steering has the opposite lateral-error sign. Heading
+            # damping stabilizes the front-mounted (now trailing) IR array.
+            correction = max(-0.8, min(0.8, 0.4 * error - 0.08 * yaw_error))
+            left.setVelocity(-1.8 - correction)
+            right.setVelocity(-1.8 + correction)
+            if robot.step(step) == -1:
+                return False
+            nav.update_odometry(left_enc.getValue(), right_enc.getValue())
+            if nav.travel_distance - progress_distance >= .002:
+                stalled_ms = 0
+                progress_distance = nav.travel_distance
+            else:
+                stalled_ms += step
+            if stalled_ms >= 1500:
+                print("ROCK RECOVERY STOP: Reverse motion stalled.")
+                return False
+        else:
+            return False
+
+        left.setVelocity(0.0)
+        right.setVelocity(0.0)
+        # When reversing, the axle crosses first, then the IR array 0.13 m ahead.
+        alignment = .13 + nav.travel_distance - detected_distance
+        alignment_start = nav.travel_distance
+        for _ in range(max(1, math.ceil(2000 / step))):
+            if front.getValue() > 55.0:
+                print(f"ROCK RECOVERY STOP: Alignment obstructed after reversing "
+                      f"{reversed_distance:.2f}m; front={front.getValue():.1f}.")
+                return False
+            left.setVelocity(1.5)
+            right.setVelocity(1.5)
+            if robot.step(step) == -1:
+                return False
+            nav.update_odometry(left_enc.getValue(), right_enc.getValue())
+            if nav.travel_distance - alignment_start >= alignment:
+                break
+        else:
+            return False
+        left.setVelocity(0.0)
+        right.setVelocity(0.0)
+        print("ROCK RECOVERY: Junction reached; selecting another exit.")
+        # Facing still points toward the rock. Only side exits or the road behind
+        # are candidates, even if the black line toward the rock remains visible.
+        angle, label = nav.choose_turn(can_left, False, can_right,
+                                      hunting_blue_or_yellow=target_color in ("BLUE", "YELLOW"),
+                                      target_color=target_color)
+        if angle is None:
+            return False
+        turn_angle(robot, step, left, right, left_enc, right_enc, nav, angle)
+        return True
+    finally:
+        left.setVelocity(0.0)
+        right.setVelocity(0.0)
 
 
 def move_forward(robot, step, left, right, left_enc, right_enc, nav, distance_m):
@@ -937,11 +994,13 @@ def main():
             right.setVelocity(0.0)
             nav.mark_last_branch_blocked()
             recovery_failed = not recover_from_rock(
-                robot, step, left, right, left_enc, right_enc, ir, nav, front
+                robot, step, left, right, left_enc, right_enc, ir, nav, front,
+                target_color=TARGET_SEQUENCE[target_idx]
             )
             if recovery_failed:
                 print("ROCK RECOVERY FAILED: No clear return line; stopped. Reset to retry.")
-            rock_cooldown = 100
+            last_junction_distance = nav.travel_distance
+            rock_cooldown = 0
             last_error = 0.0
             continue
 
