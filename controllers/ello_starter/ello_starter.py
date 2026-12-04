@@ -4,16 +4,16 @@ import heapq
 import math
 import sys
 
-# Physical dimensions and safe speed limits of eLLo from ROBOT_SPEC.md
-WHEEL_RADIUS = 0.10       # Drive wheel radius in meters
-AXLE_LENGTH = 0.34        # Distance between left and right wheel centers in meters
-MAX_SPEED = 6.0           # Maximum allowed wheel angular velocity in rad/s
+# ROBOT_SPEC.md හි eLLo රොබෝවේ භෞතික ප්‍රමාණ සහ ආරක්ෂිත වේග සීමා
+WHEEL_RADIUS = 0.10       # රෝදයේ අරය (මීටර්)
+AXLE_LENGTH = 0.34        # වම් සහ දකුණු රෝද මධ්‍ය අතර දුර (මීටර්)
+MAX_SPEED = 6.0           # රෝදයක උපරිම කෝණික වේගය (rad/s)
 
-# Weights from left (ir_line_0) to right (ir_line_6) to compute line offset error
+# රේඛාවෙන් ඇති පැත්තක අපගමනය ගණනය කිරීමට වමේ සිට දකුණට IR සංවේදකවල බර
 IR_WEIGHTS = [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0]
-BLACK_THRESH = 140.0      # IR sensor reading below this threshold indicates the black line
+BLACK_THRESH = 140.0      # IR අගය මෙම සීමාවට අඩු නම් කළු මාර්ග රේඛාව හඳුනාගනී
 
-# Required checkpoint order and LED RGB hex colors for each target
+# යා යුතු checkpoint අනුපිළිවෙළ සහ එක් එක් ඉලක්කයට LED එකේ RGB වර්ණ අගය
 TARGET_SEQUENCE = ["GREEN", "RED", "BLUE", "YELLOW"]
 LED_COLORS = {
     "GREEN": 0x00FF00,
@@ -24,65 +24,66 @@ LED_COLORS = {
 
 
 class MazeNavigator:
-    """Builds a live junction graph during exploration and uses BFS to reach unexplored branches."""
+    """ගවේෂණයේදී හමුවන හන්දියේ සිතියමක් තනා, නොගිය මාර්ග වෙත යාම තීරණය කරයි."""
 
     def __init__(self):
+        # රෝද encoder දත්තවලින් ඇස්තමේන්තු කරන රොබෝ ස්ථානය සහ දිශාව
         self.x = 0.0
         self.y = 0.0
-        self.heading_deg = 0.0          # Logical heading in degrees: 0=East, 90=North, 180=West, 270=South
+        self.heading_deg = 0.0          # දිශාව අංශකවලින්: 0=නැගෙනහිර, 90=උතුර, 180=බටහිර, 270=දකුණ
         self.prev_l = 0.0
         self.prev_r = 0.0
 
-        # Adjacency map: adj[(nx, ny)][dir_deg] -> (next_nx, next_ny), None, "VISITED", or "BLOCKED"
+        # හන්දියක එක් එක් දිශාවේ තත්ත්වය: ඊළඟ හන්දිය, නොගිය None, "VISITED", හෝ "BLOCKED"
         self.adj = {}
-        self.blocked_edges = set()      # Tracks ((nx, ny), dir_deg) branches blocked by rocks
-        self.blocked_spots = []         # Stores (x, y, blocked_dir) where rocks were detected
-        self.visited_nodes = set()      # Tracks junction grid cells already visited
+        self.blocked_edges = set()      # ගල්/බාධක නිසා යා නොහැකි හන්දි-දිශා සටහන් කරයි
+        self.blocked_spots = []         # බාධක හමු වූ (x, y, දිශාව) ස්ථාන සටහන් කරයි
+        self.visited_nodes = set()      # දැනටමත් ගිය හන්දි ස්ථාන සටහන් කරයි
         self.current_node = (0, 0)
-        self.last_move = None           # Stores (from_node, dir_deg) of the branch currently traversed
-        self.edge_visits = {}           # Tracks how many times ((nx, ny), dir_deg) was traversed
+        self.last_move = None           # දැනට ගමන් කරන මාර්ගයට පෙර හන්දිය සහ දිශාව මෙහි තබාගනී
+        self.edge_visits = {}           # එක් එක් මාර්ගයේ ගමන් කළ වාර ගණන ගණනය කරයි
 
     def reset_encoders(self, l_val, r_val):
-        """Syncs previous encoder readings so the first odometry update starts cleanly."""
+        """පළමු ස්ථාන ගණනය නිවැරදිව ඇරඹීමට encoder වල ආරම්භක අගයන් සකසයි."""
         self.prev_l = l_val
         self.prev_r = r_val
 
     def update_odometry(self, l_val, r_val):
-        """Updates estimated (x, y) position from left and right wheel encoder deltas."""
+        """වම් සහ දකුණු රෝද encoder වෙනස්කම් භාවිතයෙන් ඇස්තමේන්තුගත (x, y) ස්ථානය යාවත්කාලීන කරයි."""
         dl = (l_val - self.prev_l) * WHEEL_RADIUS
         dr = (r_val - self.prev_r) * WHEEL_RADIUS
         self.prev_l = l_val
         self.prev_r = r_val
 
-        # Integrate average linear displacement using current heading angle
+        # රෝද දෙකේ සාමාන්‍ය ගමන් දුර සහ දැනට ඇති දිශාවෙන් නව ස්ථානය ගණනය කරයි
         dc = (dl + dr) / 2.0
         rad = math.radians(self.heading_deg)
         self.x += dc * math.cos(rad)
         self.y += dc * math.sin(rad)
 
     def snap_node(self):
-        """Quantizes (x, y) onto a 0.60 m grid to reduce duplicate nodes from odometry drift."""
+        """Odometry දෝෂයෙන් එකම හන්දිය කිහිපයක් වීම වැළැක්වීමට ස්ථානය මීටර් 0.60 ජාලයට වට කරයි."""
         return (round(self.x / 0.60), round(self.y / 0.60))
 
     def snap_dir(self, angle_deg):
-        """Rounds any angle to the nearest cardinal direction (0, 90, 180, or 270 degrees)."""
+        """ඕනෑම කෝණයක් ආසන්නතම ප්‍රධාන දිශාවට (0, 90, 180, 270) වට කරයි."""
         return (round((angle_deg % 360.0) / 90.0) * 90) % 360
 
     def register_junction(self, available_dirs):
-        """Adds the current junction to the graph and links the previous branch to this node."""
+        """දැනට ඇති හන්දිය සිතියමට එක්කර, කලින් ගිය මාර්ගය එයට සම්බන්ධ කරයි."""
         node = self.snap_node()
         self.visited_nodes.add(node)
 
         if node not in self.adj:
             self.adj[node] = {}
 
-        # Initialize newly detected exits as unexplored (None) unless already blocked
+        # අලුතින් හඳුනාගත් සහ අවහිර නොවූ පිටවීම් නොගිය මාර්ග ලෙස සලකුණු කරයි
         for d in available_dirs:
             d = d % 360
             if (node, d) not in self.blocked_edges and d not in self.adj[node]:
                 self.adj[node][d] = None
 
-        # Link the prior junction's exit direction to this node without overwriting blocked edges
+        # අවහිර මාර්ග තත්ත්වය වෙනස් නොකර, පෙර හන්දිය සහ මෙය දෙපසට සම්බන්ධ කරයි
         if self.last_move is not None:
             prev_node, prev_dir = self.last_move
             if prev_node in self.adj and (prev_node, prev_dir) not in self.blocked_edges:
@@ -97,7 +98,7 @@ class MazeNavigator:
         return node
 
     def mark_last_branch_blocked(self):
-        """Marks the most recently taken junction branch and spatial spot as blocked."""
+        """අවසන් වරට ගිය මාර්ගය සහ බාධකය හමු වූ ස්ථානය අවහිර ලෙස සටහන් කරයි."""
         blocked_dir = self.snap_dir(self.heading_deg)
         if self.last_move is not None:
             from_node, move_dir = self.last_move
@@ -108,8 +109,8 @@ class MazeNavigator:
         self.blocked_spots.append((self.x, self.y, blocked_dir))
 
     def _bfs_next_dir_to_unexplored(self, start_node):
-        """Finds the first step direction toward an unexplored (None) branch using visit-weighted cost."""
-        # Priority queue entries: (cumulative_cost, tie_breaker, current_node, first_dir)
+        """ගමන් වාර ගණන අනුව පිරිවැය සලකා නොගිය මාර්ගයකට යා යුතු පළමු දිශාව සොයයි."""
+        # ප්‍රමුඛතා පෝලිමේ අගයන්: (මුළු පිරිවැය, අනුපිළිවෙළ, වත්මන් හන්දිය, පළමු දිශාව)
         heap = []
         counter = 0
         best_cost = {start_node: 0}
@@ -119,7 +120,7 @@ class MazeNavigator:
                 continue
             step_cost = 1 + (self.edge_visits.get((start_node, d), 0) * 15)
             if v is None:
-                # Favor low-visit unexplored exits immediately while still respecting path cost
+                # අඩුවෙන් ගිය නොගිය මාර්ගයට ප්‍රමුඛත්වය දෙමින් මුළු දුර පිරිවැයද සලකයි
                 heapq.heappush(heap, (step_cost - 50, counter, None, d))
                 counter += 1
             elif isinstance(v, tuple):
@@ -148,7 +149,7 @@ class MazeNavigator:
         return None
 
     def choose_turn(self, can_left, can_straight, can_right, hunting_blue_or_yellow=False):
-        """Chooses a turn (+90 left, 0 straight, -90 right) prioritizing unexplored and least-visited exits."""
+        """නොගිය හෝ අඩුවෙන් ගිය පිටවීමක් තෝරා හැරිය යුතු කෝණය සහ දිශාව ලබා දෙයි."""
         base_dir = self.snap_dir(self.heading_deg)
 
         dir_to_turn = {}
@@ -166,7 +167,7 @@ class MazeNavigator:
             available_dirs.append(d)
             dir_to_turn[d] = (-90, "RIGHT")
 
-        # Skip directions known to have blocked rocks within 0.55 m if safe alternatives exist
+        # මීටර් 0.55 ඇතුළත බාධක ඇති දිශාවන් මඟහැරීමට ආරක්ෂිත වෙනත් මාර්ග තිබේදැයි බලයි
         near_blocked_dirs = {
             b_dir for (bx, by, b_dir) in self.blocked_spots
             if math.hypot(self.x - bx, self.y - by) < 0.55
@@ -183,9 +184,9 @@ class MazeNavigator:
                 return 10**9
             state = self.adj[node].get(d)
             visits = self.edge_visits.get((node, d), 0)
-            # Lower score = higher priority: unexplored (None) first, then least-visited branches
+            # අඩු ලකුණට වැඩි ප්‍රමුඛත්වයක්: පළමුව නොගිය මාර්ග, ඉන්පසු අඩුවෙන් ගිය මාර්ග
             base = 0 if state is None else 25
-            # When hunting BLUE/YELLOW (upper-right quadrant), prefer North (90) & East (0) over South (270) & West (180)
+            # නිල්/කහ ඉලක්ක සොයන විට උතුරට සහ නැගෙනහිරට වැඩි කැමැත්තක් දක්වයි
             dir_bias = 0
             if hunting_blue_or_yellow:
                 if d == 180:
@@ -199,7 +200,7 @@ class MazeNavigator:
         else:
             chosen_dir = base_dir
 
-        # Mark a newly taken None branch as VISITED so it is not re-selected as unexplored
+        # තෝරාගත් නව මාර්ගය නැවත නොගිය මාර්ගයක් ලෙස නොපෙනීමට "VISITED" ලෙස සලකුණු කරයි
         if self.adj[node].get(chosen_dir) is None:
             self.adj[node][chosen_dir] = "VISITED"
 
@@ -210,8 +211,8 @@ class MazeNavigator:
 
 
 def get_line_error(ir_values):
-    """Computes weighted line-position error from the 7 IR sensors and counts active line sensors."""
-    # Invert reflectance so dark line readings (~100) have higher weight than floor (~290)
+    """IR සංවේදක හතේ අගයන්ගෙන් රේඛාවේ පිහිටීමේ දෝෂය සහ සක්‍රිය සංවේදක ගණන ලබා ගනී."""
+    # අඳුරු රේඛාවේ අඩු අගය වැඩි ශක්තියක් ලෙස සලකා බිම් අගයෙන් වෙනස ගණනය කරයි
     strengths = [max(0.0, 220.0 - v) for v in ir_values if v > 10.0]
     if len(strengths) != 7:
         return 0.0, 0
@@ -226,7 +227,7 @@ def get_line_error(ir_values):
 
 
 def get_camera_rgb(camera):
-    """Averages (R, G, B) values across the center 4x4 pixels of a downward camera."""
+    """පහළ දෙස බලන කැමරාවේ මධ්‍ය 4x4 පික්සලවල සාමාන්‍ය (R, G, B) අගය ගණනය කරයි."""
     image = camera.getImage()
     if image is None:
         return None
@@ -246,13 +247,13 @@ def get_camera_rgb(camera):
 
 
 def classify_rgb(rgb):
-    """Classifies floor color using lighting-invariant normalized RGB chromaticity ratios."""
+    """RGB අනුපාත භාවිතයෙන් බිමේ වර්ණය හඳුනාගනී; ආලෝකයේ දීප්තියේ වෙනස අඩු බලපෑමක් කරයි."""
     if rgb is None:
         return "UNKNOWN"
     r, g, b = rgb
     total = r + g + b
 
-    # Reject dark shadows, black guide lines, and dim START border edges
+    # අඳුරු සෙවණැලි, කළු මාර්ග රේඛා සහ දුර්වල START මායිම් වර්ණ ලෙස වැරදියට හඳුනාගැනීම වළක්වයි
     if total < 150.0:
         return "GROUND"
 
@@ -260,19 +261,19 @@ def classify_rgb(rgb):
     g_ratio = g / total
     b_ratio = b / total
 
-    # Yellow: high Red and Green ratios with very low Blue share
+    # කහ: රතු සහ කොළ අනුපාත ඉහළ වන අතර නිල් අනුපාතය ඉතා අඩුය
     if r_ratio > 0.38 and g_ratio > 0.38 and b_ratio < 0.22:
         return "YELLOW"
 
-    # Green: Green share clearly dominates both Red and Blue shares
+    # කොළ: කොළ අනුපාතය රතු සහ නිල් අනුපාත දෙකටම වඩා පැහැදිලිව ඉහළය
     if g_ratio > 0.42 and g_ratio > r_ratio + 0.12 and g_ratio > b_ratio + 0.12:
         return "GREEN"
 
-    # Red: Red share strongly dominates (brown ground has ~0.48 R, ~0.28 G, so require >0.55 R and gap >0.22)
+    # රතු: රතු අනුපාතය තදින් ඉහළ විය යුතුය; දුඹුරු බිමෙන් වෙනස් කිරීමට අමතර සීමාවක් යොදයි
     if r_ratio > 0.55 and r_ratio > g_ratio + 0.22 and r_ratio > b_ratio + 0.22:
         return "RED"
 
-    # Blue: Blue share clearly dominates both Red and Green shares
+    # නිල්: නිල් අනුපාතය රතු සහ කොළ අනුපාත දෙකටම වඩා පැහැදිලිව ඉහළය
     if b_ratio > 0.40 and b_ratio > r_ratio + 0.10 and b_ratio > g_ratio + 0.10:
         return "BLUE"
 
@@ -280,7 +281,7 @@ def classify_rgb(rgb):
 
 
 def detect_floor_color(color_left, color_right):
-    """Confirms a checkpoint color only when both left and right floor cameras agree."""
+    """වම් සහ දකුණු බිම් කැමරා දෙකම එකම වර්ණය පෙන්වූ විට පමණක් checkpoint එක තහවුරු කරයි."""
     left_label = classify_rgb(get_camera_rgb(color_left))
     right_label = classify_rgb(get_camera_rgb(color_right))
     if left_label == right_label and left_label not in ("GROUND", "UNKNOWN"):
@@ -289,7 +290,7 @@ def detect_floor_color(color_left, color_right):
 
 
 def turn_angle(robot, step, left, right, left_enc, right_enc, nav, angle_deg):
-    """Turns the robot in place by angle_deg (+left, -right) using encoders and updates logical heading."""
+    """Encoder අගයන් අනුව රොබෝව ස්ථානයේම හැරවා, ගණනය කරන දිශාව යාවත්කාලීන කරයි."""
     if angle_deg == 0:
         return
     start_dir = nav.snap_dir(nav.heading_deg)
@@ -314,19 +315,19 @@ def turn_angle(robot, step, left, right, left_enc, right_enc, nav, angle_deg):
 
     left.setVelocity(0.0)
     right.setVelocity(0.0)
-    # Apply exact logical turn angle to avoid wheel-slip drift in cardinal heading
+    # රෝද ලිස්සා යාමෙන් දිශා ගණනය වෙනස් නොවීමට නියමිත හැරවුම් කෝණය යොදයි
     nav.heading_deg = (start_dir + angle_deg) % 360
 
 
 def has_clear_path(ir_vals, front_val):
-    """Checks whether a black line is visible under inner IR sensors and no rock is directly ahead."""
+    """මැද IR සංවේදකවලින් කළු රේඛාවක් සහ ඉදිරි සංවේදකයෙන් බාධාවක් නැති බව පරීක්ෂා කරයි."""
     line_detected = any(v < BLACK_THRESH for v in ir_vals[1:6])
     front_clear = front_val <= 55.0
     return line_detected and front_clear
 
 
 def center_line_on_middle_ir(robot, step, left, right, left_enc, right_enc, ir, nav):
-    """Sweeps slightly left and right to align the black line under the center IR sensor (ir[3])."""
+    """රොබෝව දෙපසට සුළු වශයෙන් හරවා කළු රේඛාව මැද IR සංවේදකය (ir[3]) යටට ගෙන එයි."""
     for sweep_dir, max_steps in [(1.0, 12), (-1.0, 24), (1.0, 12)]:
         for _ in range(max_steps):
             if robot.step(step) == -1:
@@ -344,10 +345,10 @@ def center_line_on_middle_ir(robot, step, left, right, left_enc, right_enc, ir, 
 
 
 def recover_from_rock(robot, step, left, right, left_enc, right_enc, ir, nav, front):
-    """Backs up from a rock and turns 90 degrees at a time until a valid path is detected."""
+    """බාධකයෙන් පසුපසට ගොස්, යා හැකි මාර්ගයක් හමුවන තෙක් අංශක 90 බැගින් හරවයි."""
     start_dir = nav.snap_dir(nav.heading_deg)
 
-    # Reverse 0.08 m so the chassis clears the rock before rotating in place
+    # ස්ථානයේම හැරවීමට පෙර රොබෝව බාධකයෙන් ඉවත් කිරීමට මීටර් 0.08ක් පසුපසට යයි
     back_rad = 0.08 / WHEEL_RADIUS
     start_l = left_enc.getValue()
     while robot.step(step) != -1:
@@ -360,14 +361,14 @@ def recover_from_rock(robot, step, left, right, left_enc, right_enc, ir, nav, fr
     left.setVelocity(0.0)
     right.setVelocity(0.0)
 
-    # Rotate 90 degrees at a time; if no valid path is detected in that direction, rotate another 90 degrees
+    # එක් දිශාවක මාර්ගයක් නොපෙනේ නම් තවත් අංශක 90ක් හරවා නැවත පරීක්ෂා කරයි
     current_dir = start_dir
     for step_idx in range(1, 5):
         turn_angle(robot, step, left, right, left_enc, right_enc, nav, 90)
         current_dir = (start_dir + step_idx * 90) % 360
         nav.heading_deg = current_dir
 
-        # Step once so IR and front obstacle sensor readings reflect the new orientation
+        # නව දිශාවේ IR සහ ඉදිරි බාධක සංවේදක අගයන් ලබා ගැනීමට simulation පියවරක් ගනී
         if robot.step(step) == -1:
             return
         nav.update_odometry(left_enc.getValue(), right_enc.getValue())
@@ -376,16 +377,16 @@ def recover_from_rock(robot, step, left, right, left_enc, right_enc, ir, nav, fr
         front_val = front.getValue()
 
         if has_clear_path(ir_vals, front_val):
-            # Re-center the black guide line under ir[3] so upcoming junctions are detected reliably
+            # ඉදිරි හන්දි නිවැරදිව හඳුනාගැනීමට කළු රේඛාව මැද IR සංවේදකය යටට ගෙන එයි
             center_line_on_middle_ir(robot, step, left, right, left_enc, right_enc, ir, nav)
             break
 
-    # Reset last_move after rock recovery so stale branch links do not distort the next junction
+    # බාධකයෙන් පසු පැරණි මාර්ග සම්බන්ධතාවක් ඊළඟ හන්දියට බල නොපාන ලෙස එය මකා දමයි
     nav.last_move = None
 
 
 def move_forward(robot, step, left, right, left_enc, right_enc, nav, distance_m):
-    """Drives straight forward by distance_m while keeping odometry updated."""
+    """ස්ථාන ගණනය යාවත්කාලීන කරමින් නියමිත දුරක් ඉදිරියට ධාවනය කරයි."""
     target_rad = distance_m / WHEEL_RADIUS
     start_l = left_enc.getValue()
 
@@ -401,7 +402,7 @@ def move_forward(robot, step, left, right, left_enc, right_enc, nav, distance_m)
 
 
 def main():
-    """Initializes eLLo devices and executes the main autonomous maze exploration loop."""
+    """eLLo හි උපාංග සකසා ස්වයංක්‍රීය ගවේෂණයේ ප්‍රධාන ලූපය ක්‍රියාත්මක කරයි."""
     robot = Robot()
     step = int(robot.getBasicTimeStep())
 
@@ -415,16 +416,16 @@ def main():
     color_right = robot.getDevice("checkpoint_color_right")
     ir = [robot.getDevice(f"ir_line_{i}") for i in range(7)]
 
-    # Put motors into continuous velocity mode with zero initial speed
+    # මෝටර අඛණ්ඩ වේග පාලන මාදිලියට දමා ආරම්භයේදී නවතා තබයි
     for dev in [left, right]:
         dev.setPosition(float("inf"))
         dev.setVelocity(0.0)
 
-    # Enable all sensors so readings update every simulation step
+    # සෑම simulation පියවරකදීම අගයන් ලැබීමට සියලු සංවේදක සක්‍රිය කරයි
     for dev in [left_enc, right_enc, front, color_left, color_right] + ir:
         dev.enable(step)
 
-    # Step once before reading encoder baseline values for odometry
+    # Odometry සඳහා ආරම්භක encoder අගයන් කියවීමට simulation පියවරක් ගනී
     robot.step(step)
     nav = MazeNavigator()
     nav.reset_encoders(left_enc.getValue(), right_enc.getValue())
@@ -435,7 +436,7 @@ def main():
     mission_complete = False
     led.set(LED_COLORS[TARGET_SEQUENCE[target_idx]])
 
-    # Proportional-Derivative controller parameters for line following
+    # රේඛාව අනුගමනය කිරීමේ PD (අනුපාතික-ව්‍යුත්පන්න) පාලකයේ සැකසුම්
     Kp = 2.5
     Kd = 1.0
     base_speed = 4.2
@@ -445,7 +446,7 @@ def main():
     while robot.step(step) != -1:
         nav.update_odometry(left_enc.getValue(), right_enc.getValue())
 
-        # Hold both drive wheels stationary once YELLOW checkpoint is reached
+        # කහ checkpoint එකට ළඟා වූ පසු රෝද දෙකම නවතා තබයි
         if mission_complete:
             left.setVelocity(0.0)
             right.setVelocity(0.0)
@@ -454,11 +455,11 @@ def main():
         ir_vals = [s.getValue() for s in ir]
         front_val = front.getValue()
 
-        # Decrement post-recovery cooldown so a recently cleared rock does not re-trigger immediately
+        # බාධකයෙන් ගැලවුණු වහාම එය නැවත හඳුනාගැනීම වැළැක්වීමට cooldown අගය අඩු කරයි
         if rock_cooldown > 0:
             rock_cooldown -= 1
 
-        # Check floor color cameras to confirm checkpoints in order and update LED
+        # බිමේ වර්ණය කැමරා මඟින් පරීක්ෂා කර checkpoint අනුපිළිවෙළ සහ LED යාවත්කාලීන කරයි
         floor_color = detect_floor_color(color_left, color_right)
         if floor_color != "GROUND":
             if floor_color == last_seen_color:
@@ -471,7 +472,7 @@ def main():
             if stable_color_frames == 5 and floor_color == current_target:
                 print(f"CHECKPOINT CONFIRMED: {floor_color} ({target_idx + 1}/4)")
                 if current_target == "YELLOW":
-                    # Advance 0.30 m so the full robot footprint enters the YELLOW pad before stopping
+                    # සම්පූර්ණ රොබෝව කහ පුවරුව මතට ගෙන නවත්වීමට මීටර් 0.30ක් ඉදිරියට යයි
                     move_forward(robot, step, left, right, left_enc, right_enc, nav, 0.30)
                     left.setVelocity(0.0)
                     right.setVelocity(0.0)
@@ -487,7 +488,7 @@ def main():
             last_seen_color = "GROUND"
             stable_color_frames = 0
 
-        # Stop before rock contact, block the branch in graph memory, and turn 90 deg until a path appears
+        # බාධකයට ගැටීමට පෙර නවතා, එම මාර්ගය අවහිර ලෙස සටහන් කර, පිටවීමක් සොයයි
         if front_val > 55.0 and rock_cooldown == 0:
             print(f"ROCK DETECTED! front={front_val:.1f} -> Recovering")
             left.setVelocity(0.0)
@@ -498,13 +499,13 @@ def main():
             last_error = 0.0
             continue
 
-        # Check junctions even over non-YELLOW checkpoints so nearby branches are still mapped
+        # කහ නොවන checkpoint එකක් මත වුවද අසල හන්දි සහ මාර්ග සිතියම්ගත කරයි
         if floor_color != "YELLOW":
             can_left = ir_vals[0] < BLACK_THRESH and ir_vals[1] < BLACK_THRESH
             can_right = ir_vals[5] < BLACK_THRESH and ir_vals[6] < BLACK_THRESH
 
             if can_left or can_right:
-                # Advance 0.13 m so the wheel axle aligns with the junction center (IR offset = +0.13 m)
+                # රෝද අක්ෂය හන්දියේ මධ්‍යයට ගෙන ඒමට මීටර් 0.13ක් ඉදිරියට යයි (IR සංවේදකය මීටර් 0.13ක් ඉදිරියෙන් ඇත)
                 move_forward(robot, step, left, right, left_enc, right_enc, nav, 0.13)
                 after_ir = [s.getValue() for s in ir]
                 can_straight = any(after_ir[i] < BLACK_THRESH for i in (2, 3, 4))
@@ -517,7 +518,7 @@ def main():
                 last_error = 0.0
                 continue
 
-        # Sweep in place to reacquire the black line if all IR sensors briefly lose it
+        # සියලු IR සංවේදකවලට රේඛාව නොපෙනේ නම්, ස්ථානයේම හරවා නැවත සොයයි
         error, active = get_line_error(ir_vals)
         if active == 0:
             found = False
@@ -539,7 +540,7 @@ def main():
             last_error = 0.0
             continue
 
-        # Apply PD steering correction to keep eLLo centered on the black guide line
+        # PD පාලනයෙන් සුක්කානම නිවැරදි කර රොබෝව කළු මාර්ග රේඛාව මත තබාගනී
         derivative = error - last_error
         correction = (Kp * error) + (Kd * derivative)
         last_error = error
