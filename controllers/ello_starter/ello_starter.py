@@ -106,6 +106,9 @@ class MazeNavigator:
         self.travel_distance = 0.0
         self.departure_distance = 0.0
         self.recovery_incoming_dir = None
+        self.next_junction_id = 0
+        self.last_junction_departure = None
+        self.recovery_origin = None
         self.junction_positions = {}
         self.junction_exits = {}
         self.checkpoint_entries = {}
@@ -123,15 +126,10 @@ class MazeNavigator:
         self.map_revision += 1
 
     def _identify_junction(self, available_dirs):
-        """Match topology and measured travel before using nearby coordinates."""
+        """Resolve an arrival using its known road before approximate position."""
         observed = set(available_dirs) | {(self.snap_dir(self.heading_deg) + 180) % 360}
         previous = self.last_move[0] if self.last_move else None
         travelled = self.travel_distance - self.departure_distance
-
-        def compatible(node):
-            known = self.junction_exits.get(node, set())
-            return observed <= known and len(observed & known) >= 2
-
         match = None
         if self.last_move is not None:
             expected = self.adj.get(previous, {}).get(self.last_move[1])
@@ -139,15 +137,28 @@ class MazeNavigator:
             if expected in self.junction_positions and length is not None:
                 tolerance = max(.25, .15 * length)
                 if previous in self.checkpoints.values():
-                    tolerance += .72  # Opposite pad-entry sides are different points.
-                if (compatible(expected) and abs(travelled - length) <= tolerance
+                    tolerance += .72
+                # Missing exits are not proof of a different place. A newly seen
+                # exit is allowed when the traversed road strongly identifies it.
+                overlap = observed & self.junction_exits.get(expected, set())
+                if (len(overlap) >= 2 and abs(travelled - length) <= tolerance
                         and math.dist((self.x, self.y), self.junction_positions[expected]) <= .8):
                     match = expected
+        if match is None and previous is None and self.recovery_origin is not None:
+            origin = self.recovery_origin
+            if (origin in self.junction_positions
+                    and len(observed & self.junction_exits.get(origin, set())) >= 2
+                    and math.dist((self.x, self.y), self.junction_positions[origin]) <= .35):
+                match = origin
+        self.recovery_origin = None
         if match is None:
-            candidates = sorted((math.dist((self.x, self.y), position), repr(node), node)
-                                for node, position in self.junction_positions.items()
-                                if compatible(node) and not (node == previous and travelled > .2)
-                                and math.dist((self.x, self.y), position) <= .30)
+            # Position-only matching is deliberately stricter than a known road.
+            candidates = sorted((math.dist((self.x, self.y), pos), repr(node), node)
+                                for node, pos in self.junction_positions.items()
+                                if observed <= self.junction_exits.get(node, set())
+                                and len(observed & self.junction_exits.get(node, set())) >= 2
+                                and not (node == previous and travelled > .2)
+                                and math.dist((self.x, self.y), pos) <= .30)
             if candidates and (len(candidates) == 1 or candidates[1][0] - candidates[0][0] > .12):
                 match = candidates[0][2]
         if match is not None:
@@ -156,10 +167,10 @@ class MazeNavigator:
             if drift > .15:
                 print(f"JUNCTION RELOCALIZED: node={match}, correction={drift:.2f}m")
             return match, observed
-        node = self.snap_node()
-        if node in self.junction_positions:
-            node = ("junction", len(self.junction_positions))
+        self.next_junction_id += 1
+        node = ("junction", self.next_junction_id)
         self.junction_positions[node] = (self.x, self.y)
+        print(f"JUNCTION CREATED: node={node}, exits={sorted(observed)}")
         return node, observed
 
     def reset_encoders(self, l_val, r_val):
@@ -238,6 +249,20 @@ class MazeNavigator:
         old = self.adj.get(previous, {}).get(direction)
         if old == node:
             length = self.edge_lengths.get((previous, direction), length)
+        # A contradictory observation must not erase a confirmed road.
+        # A new checkpoint may legitimately split an already known segment.
+        checkpoint_split = (node in self.checkpoints.values()
+                            and old not in self.checkpoints.values()
+                            and length < self.edge_lengths.get((previous, direction), 0))
+        conflicts = [(origin, d, self.adj.get(origin, {}).get(d))
+                     for origin, d, destination in ((previous, direction, node), (node, reverse, previous))
+                     if isinstance(self.adj.get(origin, {}).get(d), tuple)
+                     and self.adj[origin][d] != destination]
+        checkpoint_split = checkpoint_split and all(
+            origin == previous and d == direction for origin, d, _ in conflicts)
+        if conflicts and not checkpoint_split:
+            print(f"MAP CONNECTION DEFERRED: from={previous}, to={node}, conflicts={conflicts}")
+            return
         # Remove stale reciprocal links if a newly observed waypoint splits a road.
         for origin, d, destination in ((previous, direction, node), (node, reverse, previous)):
             old_neighbor = self.adj.get(origin, {}).get(d)
@@ -261,6 +286,8 @@ class MazeNavigator:
         self.recovery_incoming_dir = (self.snap_dir(self.heading_deg) + 180) % 360
 
     def _depart(self, node, direction):
+        if node in self.junction_positions:
+            self.last_junction_departure = node
         self.last_move = (node, direction)
         self.departure_distance = self.travel_distance
         self.edge_visits[(node, direction)] = self.edge_visits.get((node, direction), 0) + 1
@@ -375,6 +402,7 @@ class MazeNavigator:
 
     def mark_last_branch_blocked(self):
         """අවසන් වරට ගිය මාර්ගය සහ බාධකය හමු වූ ස්ථානය අවහිර ලෙස සටහන් කරයි."""
+        self.recovery_origin = self.last_junction_departure
         self._map_changed()
         blocked_dir = self.snap_dir(self.heading_deg)
         if self.last_move is not None:
@@ -893,6 +921,62 @@ def recover_from_dead_end(robot, step, left, right, left_enc, right_enc, ir, nav
         right.setVelocity(0.0)
 
 
+def enter_checkpoint_fully(robot, step, left, right, left_enc, right_enc,
+                           ir, nav, front, color_left, color_right, color, entry_distance):
+    """Follow the line into the supplied 0.72 m pad before confirming arrival.
+
+    Cameras sit 0.13 m ahead of the axle. Moving 0.45 m from first color sighting
+    places the axle near the pad center (about 0.04 m before it for straight entry),
+    giving clearance for the 0.35 x 0.38 m footprint. This is an encoder/geometry
+    estimate, not Supervisor ground truth. Recheck color and line after stopping.
+    """
+    goal_distance = entry_distance + 0.45
+    progress = nav.travel_distance
+    stalled_ms = 0
+    previous_error = 0.0
+    print(f"CHECKPOINT ENTERING: {color}; moving fully onto pad.")
+    try:
+        for _ in range(max(1, math.ceil(4000 / step))):
+            values = [sensor.getValue() for sensor in ir]
+            error, active = get_line_error(values)
+            if (front.getValue() > 55.0 or not active
+                    or detect_floor_color(color_left, color_right) != color):
+                print(f"CHECKPOINT ENTRY STOP: {color}; obstacle, line or color lost.")
+                return False
+            if nav.travel_distance >= goal_distance:
+                break
+            correction = max(-1.0, min(1.0, 2.0 * error + .5 * (error - previous_error)))
+            previous_error = error
+            left.setVelocity(2.5 + correction)
+            right.setVelocity(2.5 - correction)
+            if robot.step(step) == -1:
+                return False
+            nav.update_odometry(left_enc.getValue(), right_enc.getValue())
+            if nav.travel_distance - progress >= .002:
+                progress = nav.travel_distance
+                stalled_ms = 0
+            else:
+                stalled_ms += step
+            if stalled_ms >= 1000:
+                return False
+        else:
+            return False
+        left.setVelocity(0.0)
+        right.setVelocity(0.0)
+        for _ in range(3):
+            if robot.step(step) == -1:
+                return False
+            nav.update_odometry(left_enc.getValue(), right_enc.getValue())
+            error, active = get_line_error([sensor.getValue() for sensor in ir])
+            if (detect_floor_color(color_left, color_right) != color
+                    or not active or abs(error) > 1.0):
+                return False
+        return True
+    finally:
+        left.setVelocity(0.0)
+        right.setVelocity(0.0)
+
+
 def main():
     """eLLo හි උපාංග සකසා ස්වයංක්‍රීය ගවේෂණයේ ප්‍රධාන ලූපය ක්‍රියාත්මක කරයි."""
     robot = Robot()
@@ -924,6 +1008,7 @@ def main():
 
     target_idx = 0
     stable_color_frames = 0
+    color_entry_distance = 0.0
     last_seen_color = "GROUND"
     mission_complete = False
     recovery_failed = False
@@ -962,17 +1047,26 @@ def main():
             else:
                 last_seen_color = floor_color
                 stable_color_frames = 1
+                color_entry_distance = nav.travel_distance
 
             current_target = TARGET_SEQUENCE[target_idx]
             if stable_color_frames == 5:
+                if not enter_checkpoint_fully(
+                        robot, step, left, right, left_enc, right_enc, ir, nav,
+                        front, color_left, color_right, floor_color, color_entry_distance):
+                    recovery_failed = True
+                    print("CHECKPOINT NOT CONFIRMED: Could not enter fully; stopped.")
+                    continue
+                last_error = 0.0
+                ir_vals = [sensor.getValue() for sensor in ir]
+                front_val = front.getValue()
                 nav.remember_checkpoint(floor_color)
                 checkpoint_event = True
                 print(f"CHECKPOINT MAPPED: {floor_color}")
             if stable_color_frames == 5 and floor_color == current_target:
                 print(f"CHECKPOINT CONFIRMED: {floor_color} ({target_idx + 1}/4)")
                 if current_target == "YELLOW":
-                    # සම්පූර්ණ රොබෝව කහ පුවරුව මතට ගෙන නවත්වීමට මීටර් 0.30ක් ඉදිරියට යයි
-                    move_forward(robot, step, left, right, left_enc, right_enc, nav, 0.30)
+                    # Already fully inside: no second forward movement.
                     left.setVelocity(0.0)
                     right.setVelocity(0.0)
                     mission_complete = True
